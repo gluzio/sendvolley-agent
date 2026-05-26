@@ -1,5 +1,34 @@
-{# A single chat message — used by chat.html and (later) by HTMX append fragments. #}
+{# A single chat message. `message` is a dict with role/content/turn_id and
+   for assistant rows an optional `parsed` block with structured variants. #}
 <div class="msg msg-{{ message.role }}" data-turn-id="{{ message.turn_id or '' }}">
   <div class="msg-role">{% if message.role == 'user' %}You{% else %}SendVolley{% endif %}</div>
-  <div class="msg-body">{{ message.content }}</div>
+  {% if message.role == 'assistant' and message.parsed and message.parsed.has_variants %}
+    {% if message.parsed.preamble %}
+      <div class="msg-body">{{ message.parsed.preamble }}</div>
+    {% endif %}
+    <div class="variant-grid">
+      {% for v in message.parsed.variants %}
+        <div class="variant-card">
+          <div class="variant-head">
+            <span class="variant-index">Variant {{ v.index }}</span>
+            {% if v.angle %}<span class="variant-angle">{{ v.angle }}</span>{% endif %}
+            <button
+              type="button"
+              class="variant-copy"
+              data-copy-target="#variant-{{ message.turn_id or 'h' }}-{{ v.index }}"
+            >Copy</button>
+          </div>
+          {% if v.subject %}
+            <div class="variant-subject"><strong>Subject:</strong> {{ v.subject }}</div>
+          {% endif %}
+          <pre class="variant-body" id="variant-{{ message.turn_id or 'h' }}-{{ v.index }}">{{ v.body }}</pre>
+        </div>
+      {% endfor %}
+    </div>
+    {% if message.parsed.trailer %}
+      <div class="msg-body">{{ message.parsed.trailer }}</div>
+    {% endif %}
+  {% else %}
+    <div class="msg-body">{{ message.content }}</div>
+  {% endif %}
 </div>

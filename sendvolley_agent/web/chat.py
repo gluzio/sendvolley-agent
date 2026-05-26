@@ -24,6 +24,7 @@ from fastapi.templating import Jinja2Templates
 from sendvolley_agent import agent, db
 from sendvolley_agent.config import settings
 from sendvolley_agent.web import streams
+from sendvolley_agent.web.variant_parser import parse_variants
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +43,40 @@ _MAX_MESSAGE_LEN = 16_000
 _pending_tasks: set[asyncio.Task] = set()
 
 
+def _parse_for_template(content: str) -> dict:
+    """Adapt ParsedMessage to a plain dict the Jinja template can iterate.
+    Returning a dataclass directly works in Jinja but mixing the shape with
+    JSON-serialisable payloads downstream is cheaper this way."""
+    parsed = parse_variants(content)
+    return {
+        "has_variants": parsed.has_variants,
+        "preamble": parsed.preamble,
+        "trailer": parsed.trailer,
+        "variants": [
+            {
+                "index": v.index, "angle": v.angle,
+                "subject": v.subject, "body": v.body,
+            }
+            for v in parsed.variants
+        ],
+    }
+
+
 @router.get("/chat", include_in_schema=False)
 async def chat_get(request: Request) -> Response:
     user = request.state.user
-    messages = db.load_conversation_history(settings.CLIENT_ID)
+    raw = db.load_conversation_history(settings.CLIENT_ID)
+    # Augment each message with a parsed structure so the template can render
+    # variant cards. User messages skip the parse — they never contain the
+    # separator format and even if they did we wouldn't want to interpret it.
+    messages = []
+    for m in raw:
+        parsed = _parse_for_template(m.content) if m.role == "assistant" else None
+        messages.append({
+            "id": m.id, "role": m.role, "content": m.content,
+            "turn_id": m.turn_id, "created_at": m.created_at,
+            "parsed": parsed,
+        })
     return templates.TemplateResponse(
         request,
         "chat.html",
@@ -63,8 +94,13 @@ async def _run_turn_with_streaming(
     """Drive run_agent_turn with an SSE-routing emit, then close the stream
     and schedule queue cleanup. Never raises — the agent loop already
     catches its own exceptions, and the close/cleanup steps are best-effort.
-    """
+
+    On assistant_message events, augment the payload with the parsed
+    variants so the client renders them as cards without a second
+    round-trip."""
     async def emit(event_type: str, data: dict) -> None:
+        if event_type == "assistant_message":
+            data = {**data, "parsed": _parse_for_template(data.get("content", ""))}
         await streams.emit_to(turn_id, event_type, data)
     try:
         await agent.run_agent_turn(client_id, body, turn_id, emit)

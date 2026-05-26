@@ -84,6 +84,62 @@
     padding: 8px 4px;
     font-size: 0.9rem;
   }
+  .variant-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .variant-card {
+    border: 1px solid #e8e8ed;
+    border-radius: 10px;
+    padding: 10px 12px;
+    background: #fbfbfd;
+  }
+  .variant-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 0.8rem;
+  }
+  .variant-index { font-weight: 600; color: #1d1d1f; }
+  .variant-angle {
+    color: #6e6e73;
+    background: #f0f0f4;
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+  .variant-copy {
+    margin-left: auto;
+    width: auto;
+    padding: 2px 10px;
+    font-size: 0.75rem;
+    height: auto;
+    background: #ffffff;
+    color: #0071e3;
+    border: 1px solid #d2d2d7;
+    border-radius: 6px;
+    font-weight: 500;
+  }
+  .variant-copy:hover { background: #f0f7ff; }
+  .variant-copy.copied { background: #d3f9d8; color: #0a7d23; border-color: #b2f0bd; }
+  .variant-subject {
+    font-size: 0.9rem;
+    margin-bottom: 4px;
+  }
+  .variant-body {
+    margin: 0;
+    padding: 8px 10px;
+    background: #ffffff;
+    border-radius: 6px;
+    border: 1px solid #f0f0f4;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.85rem;
+    line-height: 1.45;
+  }
 </style>
 <div class="topbar">
   <div class="brand">SendVolley — {{ client_name }}</div>
@@ -168,7 +224,11 @@
     es.addEventListener('assistant_message', (e) => {
       const d = JSON.parse(e.data);
       toolStatusEl.remove();
-      appendAssistantMessage(d.content, turnId);
+      if (d.parsed && d.parsed.has_variants) {
+        appendAssistantWithVariants(d.parsed, turnId);
+      } else {
+        appendAssistantMessage(d.content, turnId);
+      }
       es.close();
       setInputEnabled(true);
       input.focus();
@@ -203,6 +263,70 @@
     history.appendChild(el);
     scrollHistoryToEnd();
   }
+  function appendAssistantWithVariants(parsed, turnId) {
+    const el = document.createElement('div');
+    el.className = 'msg msg-assistant';
+    el.dataset.turnId = turnId;
+    const role = document.createElement('div');
+    role.className = 'msg-role';
+    role.textContent = 'SendVolley';
+    el.appendChild(role);
+    if (parsed.preamble) {
+      const p = document.createElement('div');
+      p.className = 'msg-body';
+      p.textContent = parsed.preamble;
+      el.appendChild(p);
+    }
+    const grid = document.createElement('div');
+    grid.className = 'variant-grid';
+    parsed.variants.forEach(v => grid.appendChild(buildVariantCard(v, turnId)));
+    el.appendChild(grid);
+    if (parsed.trailer) {
+      const t = document.createElement('div');
+      t.className = 'msg-body';
+      t.textContent = parsed.trailer;
+      el.appendChild(t);
+    }
+    history.appendChild(el);
+    scrollHistoryToEnd();
+  }
+  function buildVariantCard(v, turnId) {
+    const card = document.createElement('div');
+    card.className = 'variant-card';
+    const head = document.createElement('div');
+    head.className = 'variant-head';
+    const idx = document.createElement('span');
+    idx.className = 'variant-index';
+    idx.textContent = `Variant ${v.index}`;
+    head.appendChild(idx);
+    if (v.angle) {
+      const angle = document.createElement('span');
+      angle.className = 'variant-angle';
+      angle.textContent = v.angle;
+      head.appendChild(angle);
+    }
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'variant-copy';
+    copyBtn.textContent = 'Copy';
+    const bodyId = `variant-live-${turnId}-${v.index}`;
+    copyBtn.dataset.copyTarget = `#${bodyId}`;
+    head.appendChild(copyBtn);
+    card.appendChild(head);
+    if (v.subject) {
+      const subj = document.createElement('div');
+      subj.className = 'variant-subject';
+      subj.innerHTML = '<strong>Subject:</strong> ';
+      subj.appendChild(document.createTextNode(v.subject));
+      card.appendChild(subj);
+    }
+    const body = document.createElement('pre');
+    body.className = 'variant-body';
+    body.id = bodyId;
+    body.textContent = v.body;
+    card.appendChild(body);
+    return card;
+  }
   function appendToolStatus(initialText) {
     const el = document.createElement('div');
     el.className = 'chat-pending';
@@ -223,5 +347,27 @@
     window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
   }
   document.addEventListener('DOMContentLoaded', scrollHistoryToEnd);
+
+  // Delegated copy-to-clipboard. Works for both history-rendered cards and
+  // SSE-rendered cards. The button stores a CSS selector for the <pre> body
+  // it should copy; we read .textContent so subject lines and angle chips
+  // don't leak into the clipboard payload.
+  document.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('.variant-copy');
+    if (!btn) return;
+    const target = document.querySelector(btn.dataset.copyTarget);
+    if (!target) return;
+    try {
+      await navigator.clipboard.writeText(target.textContent);
+      btn.classList.add('copied');
+      btn.textContent = 'Copied';
+      setTimeout(() => {
+        btn.classList.remove('copied');
+        btn.textContent = 'Copy';
+      }, 1400);
+    } catch (err) {
+      btn.textContent = 'Copy failed';
+    }
+  });
 </script>
 {% endblock %}
