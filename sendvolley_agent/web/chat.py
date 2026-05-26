@@ -9,16 +9,21 @@ from __future__ import annotations
 # Commit 5–7 introduce the per-turn queue and the SSE endpoint, after which
 # this handler switches to schedule-and-return-turn_id.
 
+import asyncio
+import json
 import logging
+import time
 import uuid
 from pathlib import Path
+from typing import AsyncIterator
 
-from fastapi import APIRouter, Form, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi import APIRouter, Form, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 from sendvolley_agent import agent, db
 from sendvolley_agent.config import settings
+from sendvolley_agent.web import streams
 
 logger = logging.getLogger(__name__)
 
@@ -88,3 +93,84 @@ async def chat_message_post(
             templates.get_template("_message.html").render(message=m)
         )
     return HTMLResponse(content="\n".join(rendered))
+
+
+# ---------------------------------------------------------------------------
+# GET /chat/stream — SSE endpoint (§11.11). Commit 6 wires the endpoint;
+# commit 7 wires the producer side (background task + emit callback).
+# ---------------------------------------------------------------------------
+
+# SSE comment-line heartbeat. Useful for two reasons:
+#   1. Some intermediaries (Caddy with default buffering) hold streams that
+#      don't flush periodically. A `:keepalive` line forces a flush.
+#   2. The browser's EventSource will silently drop a connection with no
+#      bytes for ~3 minutes; this keeps it alive while the agent is busy.
+_HEARTBEAT_INTERVAL_S = 15.0
+
+
+def _format_sse(event_type: str, data: dict) -> str:
+    """Standard SSE wire format: `event: <type>\\ndata: <json>\\n\\n`."""
+    payload = json.dumps(data, default=str)
+    return f"event: {event_type}\ndata: {payload}\n\n"
+
+
+async def _sse_event_source(
+    queue: asyncio.Queue, turn_id: str,
+) -> AsyncIterator[str]:
+    """Drain `queue` until END_OF_STREAM, yielding SSE-formatted strings.
+    Periodic `:keepalive` comments are interleaved so the connection
+    survives proxy buffering during long agent turns."""
+    events_emitted = 0
+    t0 = time.monotonic()
+    try:
+        while True:
+            try:
+                event = await asyncio.wait_for(
+                    queue.get(), timeout=_HEARTBEAT_INTERVAL_S,
+                )
+            except asyncio.TimeoutError:
+                yield ": keepalive\n\n"
+                continue
+            if event is streams.END_OF_STREAM:
+                break
+            yield _format_sse(event["type"], event["data"])
+            events_emitted += 1
+    finally:
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "chat_stream_closed",
+            extra={
+                "turn_id": turn_id,
+                "duration_ms": duration_ms,
+                "events_emitted": events_emitted,
+            },
+        )
+
+
+@router.get("/chat/stream", include_in_schema=False)
+async def chat_stream(request: Request, turn_id: str) -> Response:
+    queue = streams.get_queue(turn_id)
+    if queue is None:
+        # No queue means: turn never existed, or the cleanup timer already
+        # fired. Either way the right response is 404 — the browser knows
+        # not to retry. (A turn that already completed: history reload
+        # surfaces the message; no stream needed.)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    ip = getattr(request.client, "host", None) if request.client else None
+    logger.info(
+        "chat_stream_opened",
+        extra={"turn_id": turn_id, "ip": ip},
+    )
+
+    return StreamingResponse(
+        _sse_event_source(queue, turn_id),
+        media_type="text/event-stream",
+        headers={
+            # Belt-and-braces against intermediaries that buffer streams.
+            # Caddy is generally well-behaved but Cloudflare/other CDNs
+            # are not, and these headers are the documented opt-out.
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
