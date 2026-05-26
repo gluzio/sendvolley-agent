@@ -1,6 +1,6 @@
 # sendvolley-agent
 
-The per-client agent that runs on a dedicated Hetzner VPS for each SendVolley customer. Receives WhatsApp messages via Twilio, reasons with Claude, calls SendVolley/Apollo/Instantly tools, sends replies back via Twilio.
+The per-client agent that runs on a dedicated Hetzner VPS for each SendVolley customer. The client logs in to a web chat at `https://<client-id>.sendvolley.com` (v0.2, in progress), reasons with Claude, calls SendVolley/Apollo/Bouncer/Instantly tools, and sees replies stream back into the browser. (v0.1 shipped on Twilio WhatsApp; v0.2 supersedes it — see Status below.)
 
 Custom Python (FastAPI + Anthropic SDK). No agent framework. ~600–900 lines total.
 
@@ -65,6 +65,13 @@ Files must be built in dependency order, one focused session each. **Do not star
   Caddy/Let's Encrypt, Twilio sandbox WhatsApp, SendVolley MCP Worker on
   Cloudflare. Eight Anthropic tools still stubbed; generate_copy is the only
   one wired in v0.1.
+- **v0.2 — IN PROGRESS (May 26, 2026)** — pivot from WhatsApp/Twilio to a web
+  chat hosted on the per-client VPS. See [ARCHITECTURE.md](./ARCHITECTURE.md)
+  v0.2 (binding) for the full surface. Phase plan: A' web auth + login pages,
+  B' chat UI, C' SSE streaming, D' settings page, E' vendor tools.
+  Phase A' is the current work. The v0.1 WhatsApp pipeline remains live on
+  the production VPS until the web-chat stack is verified end-to-end; Twilio
+  code stays in the repo until that cutover.
 
 ## License
 
