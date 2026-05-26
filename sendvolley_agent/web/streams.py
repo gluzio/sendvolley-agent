@@ -42,6 +42,12 @@ DEFAULT_CLEANUP_DELAY_SECONDS = 60
 
 _turn_queues: dict[str, asyncio.Queue] = {}
 _cleanup_tasks: dict[str, asyncio.Task] = {}
+# Sticky 'producer is done' flag, distinct from queue emptiness. A late
+# reconnect during the 60s cleanup grace window needs to know the turn is
+# already finished — otherwise it'd block forever waiting for a sentinel
+# that the original SSE consumer already drained. The SSE handler checks
+# this flag at each heartbeat tick.
+_completed_turns: set[str] = set()
 
 
 def create_queue(turn_id: str) -> asyncio.Queue:
@@ -87,9 +93,11 @@ def schedule_queue_cleanup(
             await asyncio.sleep(delay)
         except asyncio.CancelledError:
             return
-        # Pop both the queue and our own task entry.
+        # Pop everything: queue, our task entry, completion flag. After this
+        # point a reconnect with the same turn_id sees a vanilla 404.
         _turn_queues.pop(turn_id, None)
         _cleanup_tasks.pop(turn_id, None)
+        _completed_turns.discard(turn_id)
         logger.debug(
             "stream_queue_cleaned",
             extra={"turn_id": turn_id, "delay_s": delay},
@@ -115,13 +123,24 @@ async def emit_to(turn_id: str, event_type: str, data: dict) -> None:
 
 
 async def close_stream(turn_id: str) -> None:
-    """Push the END_OF_STREAM sentinel. The SSE generator unblocks, finishes
-    the HTTP response, and the cleanup timer (scheduled separately) will
-    delete the queue."""
+    """Mark the turn complete and push the END_OF_STREAM sentinel. The SSE
+    generator unblocks, finishes the HTTP response, and the cleanup timer
+    (scheduled separately) will delete the queue.
+
+    The sticky 'complete' flag lets a late reconnect during the 60s cleanup
+    window exit immediately instead of blocking on a sentinel that the
+    original SSE consumer already drained."""
+    _completed_turns.add(turn_id)
     queue = _turn_queues.get(turn_id)
     if queue is None:
         return
     await queue.put(END_OF_STREAM)
+
+
+def is_complete(turn_id: str) -> bool:
+    """True iff close_stream was called for this turn. Used by the SSE
+    handler to exit a reconnected stream that has nothing left to deliver."""
+    return turn_id in _completed_turns
 
 
 # ---------------------------------------------------------------------------

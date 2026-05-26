@@ -97,13 +97,43 @@ async def _run_turn_with_streaming(
 
     On assistant_message events, augment the payload with the parsed
     variants so the client renders them as cards without a second
-    round-trip."""
+    round-trip. A failure in the parser must not lose the message; we
+    fall back to .content-only and log the parser exception."""
     async def emit(event_type: str, data: dict) -> None:
         if event_type == "assistant_message":
-            data = {**data, "parsed": _parse_for_template(data.get("content", ""))}
+            try:
+                data = {
+                    **data,
+                    "parsed": _parse_for_template(data.get("content", "")),
+                }
+            except Exception:
+                logger.exception(
+                    "variant_parse_failed",
+                    extra={"turn_id": turn_id},
+                )
         await streams.emit_to(turn_id, event_type, data)
     try:
         await agent.run_agent_turn(client_id, body, turn_id, emit)
+    except Exception as e:
+        # The agent loop itself catches and emits. If we get here it's a bug
+        # in this wrapper or in the parser path above. Surface an error event
+        # so the UI doesn't hang waiting for assistant_message; the user
+        # row is already persisted but no assistant row was — the chat will
+        # look one-sided until they refresh.
+        logger.exception(
+            "chat_stream_wrapper_failed",
+            extra={"client_id": client_id, "turn_id": turn_id},
+        )
+        try:
+            await streams.emit_to(turn_id, "error", {
+                "message": "Something went wrong on my end. Try again?",
+                "code": f"wrapper_failed:{type(e).__name__}",
+            })
+        except Exception:
+            logger.exception(
+                "chat_stream_error_emit_failed",
+                extra={"turn_id": turn_id},
+            )
     finally:
         await streams.close_stream(turn_id)
         streams.schedule_queue_cleanup(turn_id)
@@ -175,16 +205,29 @@ async def _sse_event_source(
 ) -> AsyncIterator[str]:
     """Drain `queue` until END_OF_STREAM, yielding SSE-formatted strings.
     Periodic `:keepalive` comments are interleaved so the connection
-    survives proxy buffering during long agent turns."""
+    survives proxy buffering during long agent turns.
+
+    Reconnect handling: if the turn is already marked complete and the
+    queue is empty, exit immediately — the original SSE consumer drained
+    the sentinel before disconnecting, and this is a late reconnect
+    inside the 60s cleanup window."""
     events_emitted = 0
     t0 = time.monotonic()
     try:
         while True:
+            # Fast path for reconnect-after-completion: don't wait on a
+            # queue that has nothing left to deliver.
+            if streams.is_complete(turn_id) and queue.empty():
+                break
             try:
                 event = await asyncio.wait_for(
                     queue.get(), timeout=_HEARTBEAT_INTERVAL_S,
                 )
             except asyncio.TimeoutError:
+                # Heartbeat tick. If the producer finished while we waited
+                # and emptied the queue, exit cleanly.
+                if streams.is_complete(turn_id) and queue.empty():
+                    break
                 yield ": keepalive\n\n"
                 continue
             if event is streams.END_OF_STREAM:
