@@ -20,9 +20,22 @@ class ToolExecutionError(RuntimeError):
 
 class WebhookAuthenticationError(RuntimeError):
     """Raised when an inbound Twilio webhook fails HMAC signature or source-IP
-    verification (§4.4)."""
+    verification (§4.4). v0.1 Twilio surface only; removed when WhatsApp is cut over."""
 
 
 class TwilioSendError(RuntimeError):
     """Raised when a Twilio outbound send fails — either Twilio rejected the request
-    (4xx with error code) or all transport retries were exhausted (5xx / network)."""
+    (4xx with error code) or all transport retries were exhausted (5xx / network).
+    v0.1 Twilio surface only; removed when WhatsApp is cut over."""
+
+
+class WebAuthenticationError(RuntimeError):
+    """Raised when a web request fails session validation: missing cookie,
+    bad signature, unknown/stale session, or expired (idle or absolute). Handled
+    by the auth middleware, which redirects to /login (§4.6)."""
+
+
+class RateLimitedError(RuntimeError):
+    """Raised when a login attempt is rejected by the rate limiter — too many
+    failed attempts from the same IP within the window (§4.6, §11.10).
+    Handled by the /login route, which returns 429."""
