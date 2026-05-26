@@ -68,10 +68,12 @@ Files must be built in dependency order, one focused session each. **Do not star
 - **v0.2 — IN PROGRESS (May 26, 2026)** — pivot from WhatsApp/Twilio to a web
   chat hosted on the per-client VPS. See [ARCHITECTURE.md](./ARCHITECTURE.md)
   v0.2 (binding) for the full surface. Phase plan: A' web auth + login pages,
-  B' chat UI, C' SSE streaming, D' settings page, E' vendor tools.
-  Phase A' is the current work. The v0.1 WhatsApp pipeline remains live on
-  the production VPS until the web-chat stack is verified end-to-end; Twilio
-  code stays in the repo until that cutover.
+  B' chat UI + agent integration + SSE streaming + variant cards, C' settings
+  page, D' vendor tools (Apollo, Bouncer, Instantly), E' memory + proposals.
+  Phase A' done; **Phase B' delivered** — chat + streaming + variants. Phase
+  C' is the current work. The v0.1 WhatsApp pipeline remains live on the
+  production VPS until the web-chat stack is verified end-to-end on a fresh
+  VPS; Twilio code stays in the repo until that cutover (§12).
 
 ## License
 
