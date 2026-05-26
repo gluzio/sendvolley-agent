@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import APIRouter, Form, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 from sendvolley_agent import agent, db
@@ -37,6 +37,10 @@ templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
 # context get fed to Anthropic on every turn so unchecked growth is expensive.
 _MAX_MESSAGE_LEN = 16_000
 
+# Module-level pending-task set. Mirrors webhook.py's pattern. Without this,
+# tasks scheduled via create_task are at risk of GC before completion.
+_pending_tasks: set[asyncio.Task] = set()
+
 
 @router.get("/chat", include_in_schema=False)
 async def chat_get(request: Request) -> Response:
@@ -53,17 +57,30 @@ async def chat_get(request: Request) -> Response:
     )
 
 
+async def _run_turn_with_streaming(
+    client_id: str, body: str, turn_id: str,
+) -> None:
+    """Drive run_agent_turn with an SSE-routing emit, then close the stream
+    and schedule queue cleanup. Never raises — the agent loop already
+    catches its own exceptions, and the close/cleanup steps are best-effort.
+    """
+    async def emit(event_type: str, data: dict) -> None:
+        await streams.emit_to(turn_id, event_type, data)
+    try:
+        await agent.run_agent_turn(client_id, body, turn_id, emit)
+    finally:
+        await streams.close_stream(turn_id)
+        streams.schedule_queue_cleanup(turn_id)
+
+
 @router.post("/chat/message", include_in_schema=False)
 async def chat_message_post(
     request: Request,
     message: str = Form(...),
 ) -> Response:
-    user = request.state.user
     body = message.strip()
     if not body:
-        # Empty submissions: render nothing — HTMX's hx-swap will leave the
-        # history untouched and the client-side reset clears the textarea.
-        return HTMLResponse(content="", status_code=204)
+        return JSONResponse({"error": "empty_message"}, status_code=400)
     if len(body) > _MAX_MESSAGE_LEN:
         body = body[:_MAX_MESSAGE_LEN]
 
@@ -76,23 +93,26 @@ async def chat_message_post(
         extra={"client_id": client_id, "turn_id": turn_id, "ip": ip},
     )
 
+    # §11.1 step 2: persist before scheduling. A history reload while the
+    # turn is in flight surfaces the user row even if the SSE handshake
+    # hasn't happened yet.
     db.persist_user_message(client_id, turn_id, body)
 
-    # Inline await — Phase B' commit 4 checkpoint. The page hangs for ~10-15s
-    # during the agent turn. Commit 7 swaps this for an asyncio.create_task
-    # + SSE handshake.
-    await agent.run_agent_turn(client_id, body, turn_id)
+    # §11.1 steps 3-4: register the queue first, THEN schedule the task.
+    # The order matters — the agent loop calls emit() almost immediately
+    # (first tool_started fires within ~1s of the API call), and we need
+    # the queue to exist by the time it does. Conversely, the browser
+    # opens the EventSource only after receiving this response, so the
+    # SSE handler never needs to race against queue creation.
+    streams.create_queue(turn_id)
 
-    # Return only the two rows added by THIS turn so HTMX can append.
-    rendered: list[str] = []
-    new_messages = [
-        m for m in db.load_conversation_history(client_id) if m.turn_id == turn_id
-    ]
-    for m in new_messages:
-        rendered.append(
-            templates.get_template("_message.html").render(message=m)
-        )
-    return HTMLResponse(content="\n".join(rendered))
+    task = asyncio.create_task(
+        _run_turn_with_streaming(client_id, body, turn_id)
+    )
+    _pending_tasks.add(task)
+    task.add_done_callback(_pending_tasks.discard)
+
+    return JSONResponse({"turn_id": turn_id})
 
 
 # ---------------------------------------------------------------------------

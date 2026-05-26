@@ -104,16 +104,7 @@
       </div>
     {% endif %}
   </div>
-  <form
-    class="chat-input-row"
-    id="chat-form"
-    hx-post="/chat/message"
-    hx-target="#chat-history"
-    hx-swap="beforeend"
-    hx-disabled-elt="find textarea, find button"
-    hx-on::before-request="onBeforeSubmit(event)"
-    hx-on::after-request="onAfterSubmit(event)"
-  >
+  <form class="chat-input-row" id="chat-form">
     <textarea
       name="message"
       id="chat-input"
@@ -124,60 +115,113 @@
     <button type="submit" id="chat-send">Send</button>
   </form>
 </div>
-<script src="https://unpkg.com/htmx.org@2.0.3" integrity="sha384-0895/pl2MU10Hqc6jd4RvrthNlDiE9U1tWmX7WRESftEDRosgxNsQG/Ze9YMRzHq" crossorigin="anonymous"></script>
 <script>
-  // Minimal pending-state UX. Real SSE-driven incremental updates land in
-  // commit 7; this commit's UX is "show 'thinking...' while the request hangs."
-  function onBeforeSubmit(ev) {
-    const empty = document.getElementById('chat-empty');
-    if (empty) empty.remove();
-    // Mirror the user's text into the history immediately so the page feels
-    // responsive while the inline-await runs. The server response will
-    // re-append both rows; we dedupe by data-turn-id post-swap.
-    const input = document.getElementById('chat-input');
+  // Chat client: POST → turn_id → EventSource. No build chain, no framework.
+  const form = document.getElementById('chat-form');
+  const input = document.getElementById('chat-input');
+  const sendBtn = document.getElementById('chat-send');
+  const history = document.getElementById('chat-history');
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
     const text = (input.value || '').trim();
-    if (!text) { ev.preventDefault(); return; }
-    appendLocalUserMessage(text);
-    appendPendingIndicator();
+    if (!text) return;
+    removeEmptyState();
+    appendUserMessage(text);
+    const toolStatusEl = appendToolStatus('Sending...');
+    setInputEnabled(false);
     input.value = '';
+    try {
+      const res = await fetch('/chat/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ message: text }),
+      });
+      if (!res.ok) {
+        toolStatusEl.textContent = `Couldn't send message (HTTP ${res.status}).`;
+        setInputEnabled(true);
+        return;
+      }
+      const { turn_id } = await res.json();
+      openStream(turn_id, toolStatusEl);
+    } catch (err) {
+      toolStatusEl.textContent = `Network error: ${err.message}.`;
+      setInputEnabled(true);
+    }
+  });
+
+  function openStream(turnId, toolStatusEl) {
+    const es = new EventSource(`/chat/stream?turn_id=${encodeURIComponent(turnId)}`);
+    es.addEventListener('tool_started', (e) => {
+      const d = JSON.parse(e.data);
+      toolStatusEl.textContent = `Calling ${d.tool}...`;
+      toolStatusEl.dataset.tool = d.tool;
+      scrollHistoryToEnd();
+    });
+    es.addEventListener('tool_complete', (e) => {
+      const d = JSON.parse(e.data);
+      const secs = (d.latency_ms / 1000).toFixed(1);
+      const verb = d.is_error ? 'failed' : 'complete';
+      toolStatusEl.textContent = `${d.tool} ${verb} (${secs}s)`;
+      scrollHistoryToEnd();
+    });
+    es.addEventListener('assistant_message', (e) => {
+      const d = JSON.parse(e.data);
+      toolStatusEl.remove();
+      appendAssistantMessage(d.content, turnId);
+      es.close();
+      setInputEnabled(true);
+      input.focus();
+    });
+    es.addEventListener('error', (e) => {
+      // Server-sent `error` events arrive as MessageEvents with .data set.
+      // The native EventSource transport-error has no .data — both end up here.
+      let msg = 'The agent ran into a problem.';
+      if (e.data) {
+        try { msg = JSON.parse(e.data).message || msg; } catch (_) {}
+      }
+      toolStatusEl.textContent = msg;
+      es.close();
+      setInputEnabled(true);
+    });
   }
-  function onAfterSubmit(ev) {
-    removePendingIndicator();
-    dedupeOptimisticRows();
-    scrollHistoryToEnd();
-  }
-  function appendLocalUserMessage(text) {
-    const history = document.getElementById('chat-history');
+
+  function appendUserMessage(text) {
     const el = document.createElement('div');
     el.className = 'msg msg-user';
-    el.dataset.optimistic = '1';
     el.innerHTML = '<div class="msg-role">You</div><div class="msg-body"></div>';
     el.querySelector('.msg-body').textContent = text;
     history.appendChild(el);
     scrollHistoryToEnd();
   }
-  function appendPendingIndicator() {
-    const history = document.getElementById('chat-history');
+  function appendAssistantMessage(text, turnId) {
+    const el = document.createElement('div');
+    el.className = 'msg msg-assistant';
+    el.dataset.turnId = turnId;
+    el.innerHTML = '<div class="msg-role">SendVolley</div><div class="msg-body"></div>';
+    el.querySelector('.msg-body').textContent = text;
+    history.appendChild(el);
+    scrollHistoryToEnd();
+  }
+  function appendToolStatus(initialText) {
     const el = document.createElement('div');
     el.className = 'chat-pending';
-    el.id = 'chat-pending';
-    el.textContent = 'SendVolley is thinking...';
+    el.textContent = initialText;
     history.appendChild(el);
+    scrollHistoryToEnd();
+    return el;
   }
-  function removePendingIndicator() {
-    const el = document.getElementById('chat-pending');
-    if (el) el.remove();
+  function removeEmptyState() {
+    const empty = document.getElementById('chat-empty');
+    if (empty) empty.remove();
   }
-  function dedupeOptimisticRows() {
-    // The server appends the canonical user+assistant rows. Remove our local
-    // user-message placeholder once the server's version is present.
-    const optimistic = document.querySelectorAll('.msg-user[data-optimistic="1"]');
-    optimistic.forEach(el => el.remove());
+  function setInputEnabled(on) {
+    input.disabled = !on;
+    sendBtn.disabled = !on;
   }
   function scrollHistoryToEnd() {
     window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
   }
-  // Initial scroll-to-bottom on page load.
   document.addEventListener('DOMContentLoaded', scrollHistoryToEnd);
 </script>
 {% endblock %}
