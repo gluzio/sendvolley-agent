@@ -42,7 +42,18 @@ class Settings(BaseSettings):
 
     # --- Other vendor APIs --------------------------------------------------
     APOLLO_API_KEY: str = Field(repr=False)
+    BOUNCER_API_KEY: str = Field(default="", repr=False)
     INSTANTLY_API_KEY: str = Field(repr=False)
+
+    # --- Web auth (§4.6, §8) ------------------------------------------------
+    WEB_BASE_URL: str
+    WEB_SESSION_SECRET: str = Field(repr=False)
+    INITIAL_ADMIN_USERNAME: str
+    INITIAL_ADMIN_PASSWORD: str = Field(repr=False)
+    SESSION_IDLE_TIMEOUT_DAYS: int = Field(default=30, ge=1, le=365)
+    SESSION_ABSOLUTE_TIMEOUT_DAYS: int = Field(default=90, ge=1, le=365)
+    LOGIN_RATE_LIMIT_ATTEMPTS: int = Field(default=5, ge=1, le=1000)
+    LOGIN_RATE_LIMIT_WINDOW_MINUTES: int = Field(default=15, ge=1, le=1440)
 
     # --- Agent loop tunables ------------------------------------------------
     AGENT_MAX_ITERATIONS: int = Field(default=30, ge=1, le=100)
@@ -53,7 +64,7 @@ class Settings(BaseSettings):
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
     # --- Validators ---------------------------------------------------------
-    @field_validator("SENDVOLLEY_WORKER_URL", "TWILIO_WEBHOOK_URL")
+    @field_validator("SENDVOLLEY_WORKER_URL", "TWILIO_WEBHOOK_URL", "WEB_BASE_URL")
     @classmethod
     def _validate_https_url(cls, v: str) -> str:
         parsed = urlparse(v)
@@ -90,6 +101,40 @@ class Settings(BaseSettings):
         if not _TWILIO_SID_RE.match(v):
             raise ValueError("must match Twilio account SID format '^AC[a-f0-9]{32}$' (case-insensitive)")
         return v.upper()
+
+    @field_validator("WEB_SESSION_SECRET")
+    @classmethod
+    def _validate_session_secret(cls, v: str) -> str:
+        if len(v) < 64:
+            raise ValueError("must be at least 64 characters (rotate via install script if shorter)")
+        return v
+
+    @field_validator("INITIAL_ADMIN_PASSWORD")
+    @classmethod
+    def _validate_initial_admin_password(cls, v: str) -> str:
+        # Length floor only; rotated on first login (§4.6) so no shape constraint.
+        if len(v) < 12:
+            raise ValueError("must be at least 12 characters")
+        return v
+
+    @field_validator("INITIAL_ADMIN_USERNAME")
+    @classmethod
+    def _validate_initial_admin_username(cls, v: str) -> str:
+        # Email-as-username convention per §4.6 ("typically the client's email
+        # address"). Single-user system so this is cosmetic, but enforcing the
+        # `@` keeps onboarding scripts honest.
+        if not v or "@" not in v:
+            raise ValueError("must be a non-empty string containing '@' (email-as-username)")
+        return v
+
+    @model_validator(mode="after")
+    def _check_session_timeouts(self) -> Settings:
+        if self.SESSION_ABSOLUTE_TIMEOUT_DAYS < self.SESSION_IDLE_TIMEOUT_DAYS:
+            raise ValueError(
+                f"SESSION_ABSOLUTE_TIMEOUT_DAYS ({self.SESSION_ABSOLUTE_TIMEOUT_DAYS}) "
+                f"must be >= SESSION_IDLE_TIMEOUT_DAYS ({self.SESSION_IDLE_TIMEOUT_DAYS})"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_db_path_writeable(self) -> Settings:
