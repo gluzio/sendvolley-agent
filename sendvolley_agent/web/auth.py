@@ -224,21 +224,5 @@ async def change_password_post(
     return RedirectResponse(url="/chat", status_code=status.HTTP_303_SEE_OTHER)
 
 
-# ---------------------------------------------------------------------------
-# /chat — read-only history view (Phase B' commit 2/10).
-# The input form + streaming JS land in later commits.
-# ---------------------------------------------------------------------------
-
-@router.get("/chat", include_in_schema=False)
-async def chat_get(request: Request) -> Response:
-    user = request.state.user
-    messages = db.load_conversation_history(settings.CLIENT_ID)
-    return templates.TemplateResponse(
-        request,
-        "chat.html",
-        {
-            "user": user,
-            "client_name": settings.CLIENT_NAME,
-            "messages": messages,
-        },
-    )
+# The /chat surface (GET + POST /chat/message + later SSE) lives in chat.py
+# from Phase B' commit 4/10 onward — see sendvolley_agent/web/chat.py.

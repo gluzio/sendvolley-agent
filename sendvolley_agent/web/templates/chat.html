@@ -10,14 +10,14 @@
     padding: 0 16px 24px;
     display: flex;
     flex-direction: column;
-    min-height: 100vh;
+    min-height: calc(100vh - 56px); /* topbar */
   }
   .chat-history {
     flex: 1;
     display: flex;
     flex-direction: column;
     gap: 12px;
-    padding: 24px 0;
+    padding: 24px 0 16px;
   }
   .chat-empty {
     color: #6e6e73;
@@ -41,6 +41,49 @@
     opacity: 0.7;
   }
   .msg-body { white-space: pre-wrap; word-wrap: break-word; }
+
+  .chat-input-row {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    padding: 12px 0 16px;
+    position: sticky;
+    bottom: 0;
+    background: #f5f5f7;
+  }
+  .chat-input-row textarea {
+    flex: 1;
+    min-height: 44px;
+    max-height: 200px;
+    padding: 10px 12px;
+    border: 1px solid #d2d2d7;
+    border-radius: 8px;
+    font: inherit;
+    line-height: 1.4;
+    resize: vertical;
+    background: #ffffff;
+  }
+  .chat-input-row textarea:focus {
+    outline: none;
+    border-color: #0071e3;
+    box-shadow: 0 0 0 3px rgba(0,113,227,0.15);
+  }
+  .chat-input-row button {
+    width: auto;
+    padding: 10px 16px;
+    height: 44px;
+  }
+  .chat-input-row button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .chat-pending {
+    align-self: flex-start;
+    color: #6e6e73;
+    font-style: italic;
+    padding: 8px 4px;
+    font-size: 0.9rem;
+  }
 </style>
 <div class="topbar">
   <div class="brand">SendVolley — {{ client_name }}</div>
@@ -55,11 +98,86 @@
         {% include "_message.html" %}
       {% endfor %}
     {% else %}
-      <div class="chat-empty">
-        No messages yet. The chat input arrives in the next commit —
-        for now this just proves history loads from the database.
+      <div class="chat-empty" id="chat-empty">
+        No messages yet. Ask the agent to generate cold email variants,
+        look up a campaign, or anything else.
       </div>
     {% endif %}
   </div>
+  <form
+    class="chat-input-row"
+    id="chat-form"
+    hx-post="/chat/message"
+    hx-target="#chat-history"
+    hx-swap="beforeend"
+    hx-disabled-elt="find textarea, find button"
+    hx-on::before-request="onBeforeSubmit(event)"
+    hx-on::after-request="onAfterSubmit(event)"
+  >
+    <textarea
+      name="message"
+      id="chat-input"
+      placeholder="Send a message..."
+      rows="1"
+      required
+    ></textarea>
+    <button type="submit" id="chat-send">Send</button>
+  </form>
 </div>
+<script src="https://unpkg.com/htmx.org@2.0.3" integrity="sha384-0895/pl2MU10Hqc6jd4RvrthNlDiE9U1tWmX7WRESftEDRosgxNsQG/Ze9YMRzHq" crossorigin="anonymous"></script>
+<script>
+  // Minimal pending-state UX. Real SSE-driven incremental updates land in
+  // commit 7; this commit's UX is "show 'thinking...' while the request hangs."
+  function onBeforeSubmit(ev) {
+    const empty = document.getElementById('chat-empty');
+    if (empty) empty.remove();
+    // Mirror the user's text into the history immediately so the page feels
+    // responsive while the inline-await runs. The server response will
+    // re-append both rows; we dedupe by data-turn-id post-swap.
+    const input = document.getElementById('chat-input');
+    const text = (input.value || '').trim();
+    if (!text) { ev.preventDefault(); return; }
+    appendLocalUserMessage(text);
+    appendPendingIndicator();
+    input.value = '';
+  }
+  function onAfterSubmit(ev) {
+    removePendingIndicator();
+    dedupeOptimisticRows();
+    scrollHistoryToEnd();
+  }
+  function appendLocalUserMessage(text) {
+    const history = document.getElementById('chat-history');
+    const el = document.createElement('div');
+    el.className = 'msg msg-user';
+    el.dataset.optimistic = '1';
+    el.innerHTML = '<div class="msg-role">You</div><div class="msg-body"></div>';
+    el.querySelector('.msg-body').textContent = text;
+    history.appendChild(el);
+    scrollHistoryToEnd();
+  }
+  function appendPendingIndicator() {
+    const history = document.getElementById('chat-history');
+    const el = document.createElement('div');
+    el.className = 'chat-pending';
+    el.id = 'chat-pending';
+    el.textContent = 'SendVolley is thinking...';
+    history.appendChild(el);
+  }
+  function removePendingIndicator() {
+    const el = document.getElementById('chat-pending');
+    if (el) el.remove();
+  }
+  function dedupeOptimisticRows() {
+    // The server appends the canonical user+assistant rows. Remove our local
+    // user-message placeholder once the server's version is present.
+    const optimistic = document.querySelectorAll('.msg-user[data-optimistic="1"]');
+    optimistic.forEach(el => el.remove());
+  }
+  function scrollHistoryToEnd() {
+    window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+  }
+  // Initial scroll-to-bottom on page load.
+  document.addEventListener('DOMContentLoaded', scrollHistoryToEnd);
+</script>
 {% endblock %}

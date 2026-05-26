@@ -17,6 +17,7 @@ from sendvolley_agent import agent, db, twilio_client, webhook
 from sendvolley_agent.config import settings
 from sendvolley_agent.tools import sendvolley as sendvolley_tool
 from sendvolley_agent.web import auth as web_auth
+from sendvolley_agent.web import chat as web_chat
 from sendvolley_agent.web import passwords as web_passwords
 from sendvolley_agent.web.middleware import SessionAuthMiddleware
 
@@ -133,8 +134,9 @@ app.add_middleware(SessionAuthMiddleware)
 # pipeline is verified end-to-end and we cut prod over (per §12).
 app.include_router(webhook.router)
 
-# v0.2 surface — web-chat auth and the placeholder /chat page.
+# v0.2 surface — web-chat auth and the chat routes.
 app.include_router(web_auth.router)
+app.include_router(web_chat.router)
 
 
 @app.get("/healthz", include_in_schema=False)
