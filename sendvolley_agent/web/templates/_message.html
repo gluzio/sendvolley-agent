@@ -1,0 +1,5 @@
+{# A single chat message — used by chat.html and (later) by HTMX append fragments. #}
+<div class="msg msg-{{ message.role }}" data-turn-id="{{ message.turn_id or '' }}">
+  <div class="msg-role">{% if message.role == 'user' %}You{% else %}SendVolley{% endif %}</div>
+  <div class="msg-body">{{ message.content }}</div>
+</div>

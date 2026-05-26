@@ -225,14 +225,20 @@ async def change_password_post(
 
 
 # ---------------------------------------------------------------------------
-# /chat (Phase A' placeholder)
+# /chat — read-only history view (Phase B' commit 2/10).
+# The input form + streaming JS land in later commits.
 # ---------------------------------------------------------------------------
 
 @router.get("/chat", include_in_schema=False)
 async def chat_get(request: Request) -> Response:
     user = request.state.user
+    messages = db.load_conversation_history(settings.CLIENT_ID)
     return templates.TemplateResponse(
         request,
         "chat.html",
-        {"user": user, "client_name": settings.CLIENT_NAME},
+        {
+            "user": user,
+            "client_name": settings.CLIENT_NAME,
+            "messages": messages,
+        },
     )
