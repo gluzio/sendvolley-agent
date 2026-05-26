@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
 import sqlite3
 import time
 import uuid
@@ -62,6 +63,27 @@ class Fact:
     fact: str
     created_at: int
     updated_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class User:
+    id: int
+    username: str
+    password_hash: str        # bcrypt; never logged
+    created_at: int
+    password_changed_at: int
+    must_change_password: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Session:
+    id: str
+    user_id: int
+    created_at: int
+    last_seen_at: int
+    expires_at: int
+    ip_address: str | None
+    user_agent: str | None
 
 
 # ---------------------------------------------------------------------------
@@ -354,3 +376,159 @@ def record_proposal(
     if new_id is None:
         raise RuntimeError("INSERT did not return lastrowid")
     return new_id
+
+
+# ---------------------------------------------------------------------------
+# Web auth (§4.6, §7) — users / sessions / auth_failures
+# ---------------------------------------------------------------------------
+
+def _row_to_user(row: sqlite3.Row) -> User:
+    return User(
+        id=row["id"],
+        username=row["username"],
+        password_hash=row["password_hash"],
+        created_at=row["created_at"],
+        password_changed_at=row["password_changed_at"],
+        must_change_password=bool(row["must_change_password"]),
+    )
+
+
+def create_user(username: str, password_hash: str, must_change_password: bool) -> int:
+    """Insert the single user row at install time. v1 expects exactly one row;
+    re-running raises IntegrityError on the UNIQUE(username) constraint."""
+    now = _now_ms()
+    cursor = _connect().execute(
+        """
+        INSERT INTO users
+            (username, password_hash, created_at, password_changed_at, must_change_password)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (username, password_hash, now, now, 1 if must_change_password else 0),
+    )
+    new_id = cursor.lastrowid
+    if new_id is None:
+        raise RuntimeError("INSERT did not return lastrowid")
+    return new_id
+
+
+def get_user_by_username(username: str) -> User | None:
+    row = _connect().execute(
+        "SELECT * FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
+    return _row_to_user(row) if row else None
+
+
+def get_user_by_id(user_id: int) -> User | None:
+    row = _connect().execute(
+        "SELECT * FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+    return _row_to_user(row) if row else None
+
+
+def update_user_password(user_id: int, new_password_hash: str) -> None:
+    """Rotate the hash and clear must_change_password. Used by both the
+    /change-password endpoint and the reset-password CLI."""
+    _connect().execute(
+        """
+        UPDATE users
+        SET password_hash = ?, password_changed_at = ?, must_change_password = 0
+        WHERE id = ?
+        """,
+        (new_password_hash, _now_ms(), user_id),
+    )
+
+
+def create_session(
+    user_id: int,
+    ip_address: str | None,
+    user_agent: str | None,
+    absolute_timeout_days: int,
+) -> Session:
+    """Mint a new server-side session row. The returned `.id` is what gets
+    signed and stored in the cookie. 32 bytes = 256 bits of entropy."""
+    session_id = secrets.token_urlsafe(32)
+    now = _now_ms()
+    expires_at = now + absolute_timeout_days * 86_400_000
+    _connect().execute(
+        """
+        INSERT INTO sessions
+            (id, user_id, created_at, last_seen_at, expires_at, ip_address, user_agent)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (session_id, user_id, now, now, expires_at, ip_address, user_agent),
+    )
+    return Session(
+        id=session_id,
+        user_id=user_id,
+        created_at=now,
+        last_seen_at=now,
+        expires_at=expires_at,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
+def get_session(session_id: str) -> Session | None:
+    row = _connect().execute(
+        "SELECT * FROM sessions WHERE id = ?",
+        (session_id,),
+    ).fetchone()
+    if not row:
+        return None
+    return Session(
+        id=row["id"],
+        user_id=row["user_id"],
+        created_at=row["created_at"],
+        last_seen_at=row["last_seen_at"],
+        expires_at=row["expires_at"],
+        ip_address=row["ip_address"],
+        user_agent=row["user_agent"],
+    )
+
+
+def touch_session(session_id: str) -> None:
+    """Refresh last_seen_at; drives the idle-timeout check. Called on every
+    authenticated request to a protected route (§4.6)."""
+    _connect().execute(
+        "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+        (_now_ms(), session_id),
+    )
+
+
+def delete_session(session_id: str) -> None:
+    """Server-side invalidation. Called from /logout and from middleware when
+    a session is past its idle or absolute timeout."""
+    _connect().execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+
+def record_auth_failure(
+    attempted_username: str | None,
+    ip_address: str,
+    reason: str,
+) -> None:
+    """Log a rejected login attempt. `reason` is one of bad_password,
+    no_such_user, rate_limited — the CHECK constraint enforces this."""
+    _connect().execute(
+        """
+        INSERT INTO auth_failures (attempted_username, ip_address, reason, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (attempted_username, ip_address, reason, _now_ms()),
+    )
+
+
+def count_recent_auth_failures_for_ip(ip_address: str, window_ms: int) -> int:
+    """Count auth_failures rows for an IP within the trailing `window_ms`.
+    Drives the §4.6 rate limiter (5 attempts per 15min default). O(1) given
+    the idx_auth_failures_ip_created index."""
+    cutoff = _now_ms() - window_ms
+    row = _connect().execute(
+        """
+        SELECT COUNT(*) AS n FROM auth_failures
+        WHERE ip_address = ? AND created_at > ?
+        """,
+        (ip_address, cutoff),
+    ).fetchone()
+    return int(row["n"]) if row else 0

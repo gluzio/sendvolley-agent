@@ -84,3 +84,41 @@ CREATE TABLE IF NOT EXISTS webhook_failures (
     headers_redacted  TEXT,                        -- JSON; secrets stripped before insert
     created_at        INTEGER NOT NULL
 );
+
+-- v0.2 web-chat auth surface (§4.6, §7). Single user per VPS in v1.
+CREATE TABLE IF NOT EXISTS users (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    username              TEXT NOT NULL UNIQUE,
+    password_hash         TEXT NOT NULL,           -- bcrypt; never logged or returned in API responses
+    created_at            INTEGER NOT NULL,
+    password_changed_at   INTEGER NOT NULL,
+    must_change_password  INTEGER NOT NULL DEFAULT 0  -- 0 / 1
+);
+
+-- Server-side session state. The cookie carries only the signed `id`; everything
+-- else (user_id, timestamps, IP, UA) lives here and is the source of truth for
+-- idle/absolute timeout enforcement (§4.6).
+CREATE TABLE IF NOT EXISTS sessions (
+    id            TEXT PRIMARY KEY,                -- random URL-safe token (no client_id prefix)
+    user_id       INTEGER NOT NULL REFERENCES users(id),
+    created_at    INTEGER NOT NULL,
+    last_seen_at  INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,                -- absolute timeout = created_at + SESSION_ABSOLUTE_TIMEOUT_DAYS
+    ip_address    TEXT,
+    user_agent    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);  -- cleanup sweeps
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id    ON sessions(user_id);
+
+-- Every rejected login attempt. attempted_username is stored as-typed so we
+-- never leak whether a user exists (§7). Doubles as the rate-limit source
+-- (count rows where ip_address = ? AND created_at > now - 15min, §4.6).
+CREATE TABLE IF NOT EXISTS auth_failures (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempted_username  TEXT,                      -- nullable for cases where no username was submitted
+    ip_address          TEXT NOT NULL,
+    reason              TEXT NOT NULL CHECK (reason IN ('bad_password', 'no_such_user', 'rate_limited')),
+    created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_failures_ip_created
+    ON auth_failures(ip_address, created_at DESC);  -- rate-limit query, O(1) with this index
