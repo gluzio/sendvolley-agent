@@ -16,6 +16,9 @@ from fastapi import FastAPI
 from sendvolley_agent import agent, db, twilio_client, webhook
 from sendvolley_agent.config import settings
 from sendvolley_agent.tools import sendvolley as sendvolley_tool
+from sendvolley_agent.web import auth as web_auth
+from sendvolley_agent.web import passwords as web_passwords
+from sendvolley_agent.web.middleware import SessionAuthMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +61,40 @@ def _configure_logging() -> None:
 # Lifespan
 # ---------------------------------------------------------------------------
 
+def _seed_initial_admin_user() -> None:
+    """Insert the single admin row on a fresh DB (§4.6).
+
+    Idempotent: skips if a user already exists. The hash is computed from
+    INITIAL_ADMIN_PASSWORD; must_change_password=1 forces the user through
+    /change-password on their first successful login."""
+    existing = db.get_user_by_username(settings.INITIAL_ADMIN_USERNAME)
+    if existing is not None:
+        return
+    # Defence in depth: if a different username row exists, do not insert a
+    # second user (v1 invariant: exactly one row).
+    row = db._connect().execute("SELECT COUNT(*) AS n FROM users").fetchone()
+    if row and row["n"] > 0:
+        logger.warning(
+            "skip_seed_user_existing",
+            extra={"existing_count": row["n"]},
+        )
+        return
+    db.create_user(
+        username=settings.INITIAL_ADMIN_USERNAME,
+        password_hash=web_passwords.hash_password(settings.INITIAL_ADMIN_PASSWORD),
+        must_change_password=True,
+    )
+    logger.info(
+        "seeded_initial_admin",
+        extra={"username": settings.INITIAL_ADMIN_USERNAME},
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     _configure_logging()
     db.init_db()
+    _seed_initial_admin_user()
     logger.info(
         "app_startup",
         extra={
@@ -90,11 +123,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # ---------------------------------------------------------------------------
 
 app = FastAPI(lifespan=lifespan)
+
+# Order matters: add the session middleware before any router so it wraps
+# every request. PUBLIC_PATHS in middleware.py exempts /login, /logout,
+# /healthz; everything else is gated.
+app.add_middleware(SessionAuthMiddleware)
+
+# v0.1 surface — Twilio WhatsApp webhook. Kept live until the v0.2 web-chat
+# pipeline is verified end-to-end and we cut prod over (per §12).
 app.include_router(webhook.router)
 
+# v0.2 surface — web-chat auth and the placeholder /chat page.
+app.include_router(web_auth.router)
 
-@app.get("/health")
-def health() -> dict:
+
+@app.get("/healthz", include_in_schema=False)
+def healthz() -> dict:
+    """Unauthenticated liveness probe (§4.6 exemption). Used by Caddy and
+    by the settings page's 'agent ready' poll."""
     return {
         "ok": True,
         "client_id": settings.CLIENT_ID,

@@ -130,6 +130,12 @@ def revoke_session(session_id: str) -> None:
     db.delete_session(session_id)
 
 
+def touch_session(session_id: str) -> None:
+    """Refresh last_seen_at. Called by the middleware on every authenticated
+    request so the idle-timeout window slides forward (§4.6)."""
+    db.touch_session(session_id)
+
+
 # ---------------------------------------------------------------------------
 # Response helpers
 # ---------------------------------------------------------------------------

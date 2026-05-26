@@ -26,6 +26,12 @@ logger = logging.getLogger(__name__)
 # when we add any, would go here too.
 PUBLIC_PATHS: frozenset[str] = frozenset({"/login", "/logout", "/healthz"})
 
+# Transitional: the v0.1 Twilio webhook authenticates via HMAC, not cookies
+# (§4.4 legacy path). Removed when the Twilio code is cut over per §12.
+_LEGACY_TWILIO_PATHS: frozenset[str] = frozenset({"/whatsapp"})
+
+_EXEMPT_PATHS: frozenset[str] = PUBLIC_PATHS | _LEGACY_TWILIO_PATHS
+
 # Loopback hosts whose X-Forwarded-For headers we trust. The trusted proxy on
 # the VPS is always Caddy on localhost (§4.2). Any other source is untrusted —
 # accepting its XFF would let a hostile client evade per-IP rate limiting.
@@ -67,7 +73,7 @@ class SessionAuthMiddleware(BaseHTTPMiddleware):
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
         path = request.url.path
-        if path in PUBLIC_PATHS:
+        if path in _EXEMPT_PATHS:
             return await call_next(request)
 
         cookie_value = request.cookies.get(sessions.SESSION_COOKIE_NAME)
