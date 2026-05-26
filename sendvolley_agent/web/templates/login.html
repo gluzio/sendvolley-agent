@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Sign in — SendVolley{% endblock %}
+{% block body %}
+<div class="page">
+  <form class="card" method="post" action="/login" autocomplete="on">
+    <h1>Sign in</h1>
+    <p class="subtitle">SendVolley agent for {{ client_name }}</p>
+    {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <div class="field">
+      <label for="username">Username</label>
+      <input type="text" id="username" name="username" autocomplete="username"
+             required autofocus value="{{ username_prefill or '' }}">
+    </div>
+    <div class="field">
+      <label for="password">Password</label>
+      <input type="password" id="password" name="password"
+             autocomplete="current-password" required>
+    </div>
+    <button type="submit">Sign in</button>
+  </form>
+</div>
+{% endblock %}

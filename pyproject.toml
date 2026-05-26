@@ -23,3 +23,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["sendvolley_agent"]
+
+# Templates (.html) are data files, not Python modules — call them out
+# explicitly so the wheel build can't silently drop them.
+[tool.hatch.build.targets.wheel.force-include]
+"sendvolley_agent/web/templates" = "sendvolley_agent/web/templates"

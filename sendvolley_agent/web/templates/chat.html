@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Chat — SendVolley{% endblock %}
+{% block body %}
+{# Placeholder for Phase A'. Phase B' replaces this with the real chat UI. #}
+<div class="topbar">
+  <div class="brand">SendVolley — {{ client_name }}</div>
+  <form class="logout-form" method="get" action="/logout">
+    <button type="submit">Log out</button>
+  </form>
+</div>
+<div class="page">
+  <div class="card">
+    <h1>Chat (placeholder)</h1>
+    <p class="subtitle">Authenticated as <strong>{{ user.username }}</strong>.</p>
+    <p>
+      The chat UI lands in Phase B'. For now this page just proves the
+      session round-trip works end-to-end.
+    </p>
+  </div>
+</div>
+{% endblock %}
