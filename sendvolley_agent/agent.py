@@ -15,7 +15,6 @@ from __future__ import annotations
 # part of the product surface — Claude's tool selection behavior is shaped by
 # them — so they deserve intentional human curation before production scale.
 
-import asyncio
 import inspect
 import logging
 import time
@@ -24,11 +23,22 @@ from typing import Any, Awaitable, Callable
 
 from anthropic import AsyncAnthropic
 
-from sendvolley_agent import db, twilio_client
+from sendvolley_agent import db
 from sendvolley_agent.config import settings
 from sendvolley_agent.db import Fact
 from sendvolley_agent.errors import ConfigurationError
 from sendvolley_agent.tools.sendvolley import generate_copy
+
+# `Emit` is the per-turn callback the caller passes in. The agent loop calls
+# it for tool_started / tool_complete / assistant_message / error events
+# (§11.11). The web handler routes events to an asyncio queue consumed by the
+# SSE endpoint; the Twilio webhook bridge passes a no-op since WhatsApp has
+# no progressive UI.
+Emit = Callable[[str, dict], Awaitable[None]]
+
+
+async def _noop_emit(event_type: str, data: dict) -> None:
+    return None
 
 logger = logging.getLogger(__name__)
 
@@ -283,10 +293,10 @@ What you know about {settings.CLIENT_NAME}:
 {_format_memory_facts(facts)}
 
 Operating constraints:
-- You're talking to the client via WhatsApp. Each reply must stay under 1500 characters total — WhatsApp's hard limit is 1600 and we leave headroom.
-- Call generate_copy exactly once per turn. Three variants is the right default. Only call it a second time if the client explicitly asks for more (e.g. "give me more options", "try different angles").
-- When you receive variants from generate_copy, relay at most three to the client. If the tool returned more, mention there are additional variants available and offer to share if asked.
-- For multi-step tasks (build list → enrich → write copy → schedule), use the todo pattern: state the plan, execute each step, report progress.
+- You're talking to the client through a web chat UI on their own VPS. Replies render as markdown, so feel free to use headings, lists, and code blocks where they aid comprehension.
+- For copy generation: call generate_copy exactly once per turn. Three variants is the right default. Only call it again if the client explicitly asks for "more options" or "another batch."
+- When you receive variants from generate_copy, render them with clear separators (━━━ Variant N (angle) ━━━) so the chat UI can parse them into cards.
+- Narrate progress on multi-step tasks. The client sees your reasoning as it streams in. "Looking up the campaign..." then "Fetching the latest stats..." then "Drafting the summary..." reads as competent and reassuring.
 - Never invent prospect data, campaign stats, or copy variants. Always use a tool to fetch real information.
 - Never claim to have done something you haven't actually done via a tool call.
 - For destructive actions (deleting campaigns, removing leads), always confirm with the client first."""
@@ -375,20 +385,32 @@ async def execute_tool_safely(block: Any, client_id: str, turn_id: str) -> dict:
 
 async def run_agent_turn(
     client_id: str,
-    turn_id: str,
-    from_number: str,
     user_message: str,
-) -> None:
-    """Run a complete agent turn. Logs everything to SQLite, sends the reply
-    via Twilio. Never raises — failures are caught, logged, and surfaced to
-    the user (or swallowed per §11.7)."""
+    turn_id: str,
+    emit: Emit = _noop_emit,
+) -> str:
+    """Run a complete agent turn and return the final assistant text.
+
+    The user message must already be persisted to `conversations` by the
+    caller (per §11.1 step 2). This function:
+      - emits tool_started / tool_complete / assistant_message / error events
+        via `emit` (§11.11)
+      - persists the assistant message BEFORE emitting assistant_message so a
+        mid-stream refresh still surfaces the reply via history reload (§11.11)
+      - never raises: wrapper failures are caught, logged, and surfaced as an
+        `error` event plus a fallback assistant message (§11.7)
+
+    Returns the final text. Callers that don't need it (the WhatsApp bridge
+    used to) can discard. Empty string is returned on the edge case where
+    Claude stops without text content.
+    """
     logger.info(
         "agent_turn_started",
         extra={"client_id": client_id, "turn_id": turn_id},
     )
     try:
-        # Step 1: history. The webhook persisted the current inbound row
-        # before enqueueing us, so it's in `conversations` — strip every row
+        # Step 1: history. The caller persisted the current inbound row
+        # before invoking us, so it's in `conversations` — strip every row
         # matching the current turn_id before appending user_message explicitly
         # per §6.1. (Robust against content-normalization changes; content
         # equality matching would be brittle.)
@@ -467,15 +489,25 @@ async def run_agent_turn(
                             "tool": block.name, "tool_use_id": block.id,
                         },
                     )
+                    await emit("tool_started", {
+                        "tool": block.name, "input": block.input,
+                    })
+                    tool_t0 = time.monotonic()
                     result = await execute_tool_safely(block, client_id, turn_id)
+                    tool_latency_ms = int((time.monotonic() - tool_t0) * 1000)
                     tool_results.append(result)
                     last_tool_names.append(block.name)
+                    is_error = bool(result.get("is_error", False))
+                    await emit("tool_complete", {
+                        "tool": block.name,
+                        "is_error": is_error,
+                        "latency_ms": tool_latency_ms,
+                    })
                     logger.info(
                         "tool_complete",
                         extra={
                             "client_id": client_id, "turn_id": turn_id,
-                            "tool": block.name,
-                            "is_error": result.get("is_error", False),
+                            "tool": block.name, "is_error": is_error,
                         },
                     )
                 last_tool_names = last_tool_names[-3:]
@@ -497,13 +529,12 @@ async def run_agent_turn(
                         "iteration": iteration,
                     },
                 )
-                return
+                return ""
 
-            sid = await twilio_client.send_text(from_number, text)
-            db.record_outbound_message(
-                client_id=client_id, body=text,
-                twilio_message_sid=sid, turn_id=turn_id,
-            )
+            # §11.11 — persist BEFORE emit so a mid-stream refresh still
+            # surfaces the reply via history reload.
+            db.persist_assistant_message(client_id, turn_id, text)
+            await emit("assistant_message", {"content": text})
             logger.info(
                 "agent_turn_complete",
                 extra={
@@ -511,7 +542,7 @@ async def run_agent_turn(
                     "iterations": iteration + 1,
                 },
             )
-            return
+            return text
 
         # Step 6 fallthrough: iteration limit (§11.7)
         logger.warning(
@@ -528,27 +559,39 @@ async def run_agent_turn(
             stop_reason="iteration_limit", latency_ms=0,
             error="iteration_limit_exceeded",
         )
-        sid = await twilio_client.send_text(from_number, _STUCK_MESSAGE)
-        db.record_outbound_message(
-            client_id=client_id, body=_STUCK_MESSAGE,
-            twilio_message_sid=sid, turn_id=turn_id,
-        )
-        return
+        db.persist_assistant_message(client_id, turn_id, _STUCK_MESSAGE)
+        await emit("error", {
+            "message": _STUCK_MESSAGE, "code": "iteration_limit",
+        })
+        await emit("assistant_message", {"content": _STUCK_MESSAGE})
+        return _STUCK_MESSAGE
 
-    except Exception:
+    except Exception as e:
         logger.exception(
             "agent_turn_failed",
             extra={"client_id": client_id, "turn_id": turn_id},
         )
+        # Best-effort: persist a fallback assistant message + emit error so
+        # the UI doesn't sit forever, but if persistence itself is the thing
+        # that's broken, fall through silently.
         try:
-            sid = await twilio_client.send_text(from_number, _FALLBACK_ERROR_MESSAGE)
-            db.record_outbound_message(
-                client_id=client_id, body=_FALLBACK_ERROR_MESSAGE,
-                twilio_message_sid=sid, turn_id=turn_id,
+            db.persist_assistant_message(
+                client_id, turn_id, _FALLBACK_ERROR_MESSAGE,
             )
         except Exception:
             logger.exception(
-                "fallback_send_failed",
+                "fallback_persist_failed",
                 extra={"client_id": client_id, "turn_id": turn_id},
             )
-        return
+        try:
+            await emit("error", {
+                "message": _FALLBACK_ERROR_MESSAGE,
+                "code": f"agent_failed:{type(e).__name__}",
+            })
+            await emit("assistant_message", {"content": _FALLBACK_ERROR_MESSAGE})
+        except Exception:
+            logger.exception(
+                "fallback_emit_failed",
+                extra={"client_id": client_id, "turn_id": turn_id},
+            )
+        return _FALLBACK_ERROR_MESSAGE

@@ -21,6 +21,7 @@ from twilio.request_validator import RequestValidator
 from sendvolley_agent import db, twilio_client
 from sendvolley_agent.agent import run_agent_turn as _run_agent_turn
 from sendvolley_agent.config import settings
+from sendvolley_agent.errors import TwilioSendError
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,34 @@ def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
 
 def _twiml_ok() -> Response:
     return Response(content=_EMPTY_TWIML, media_type="application/xml", status_code=200)
+
+
+async def _run_whatsapp_turn(
+    client_id: str, user_message: str, turn_id: str, from_number: str,
+) -> None:
+    """v0.1 bridge: run the agent loop, then forward the assistant text over
+    Twilio. The agent loop itself persists the assistant row (without a
+    twilio_message_sid; idempotency is inbound-only so this is fine). Goes
+    away with the rest of this file at the §12 Twilio cutover."""
+    try:
+        text = await _run_agent_turn(client_id, user_message, turn_id)
+    except Exception:
+        # The agent loop is already supposed to swallow + log per §11.7; this
+        # is belt-and-braces in case a bug escapes.
+        logger.exception(
+            "whatsapp_bridge_agent_failed",
+            extra={"client_id": client_id, "turn_id": turn_id},
+        )
+        return
+    if not text:
+        return
+    try:
+        await twilio_client.send_text(from_number, text)
+    except TwilioSendError:
+        logger.exception(
+            "whatsapp_send_failed",
+            extra={"client_id": client_id, "turn_id": turn_id},
+        )
 
 
 @router.post("/whatsapp")
@@ -201,8 +230,12 @@ async def whatsapp_webhook(request: Request) -> Response:
     )
 
     # ----- §11.1 steps 4–5: schedule + track -----------------------------
+    # The agent loop no longer knows about Twilio (the §6.1 refactor moved
+    # transport out so the web chat can drop in). Wrap it with a coroutine
+    # that fans the returned text out to the WhatsApp number after the loop
+    # completes. v0.1-only; goes away with this whole file at §12 cutover.
     task = asyncio.create_task(
-        _run_agent_turn(settings.CLIENT_ID, turn_id, from_number, body)
+        _run_whatsapp_turn(settings.CLIENT_ID, body, turn_id, from_number)
     )
     _pending_tasks.add(task)
     task.add_done_callback(_pending_tasks.discard)
