@@ -1,10 +1,10 @@
-# SendVolley agent — architecture (v0.2)
+# SendVolley agent — architecture (v0.3)
 
 **This document is binding.** Any code in this repo must conform to it. If a proposed change conflicts with this document, the document wins. Update the document first, then change the code. Do not silently drift.
 
-**v0.2 supersedes the v1 document (May 14, 2026)**, which targeted a WhatsApp interface via Twilio. v0.1 was a milestone build that exercised the agent loop end-to-end through WhatsApp. v0.2 pivots the client interface to a web chat hosted on the per-client VPS. The agent loop, tool catalog, Worker, and most of the data model are unchanged. What changes is the front door and the operating model.
+**v0.2 supersedes the v1 document (May 14, 2026)**, which targeted a WhatsApp interface via Twilio. v0.1 was a milestone build that exercised the agent loop end-to-end through WhatsApp. v0.2 pivots the client interface to a web chat hosted on the per-client VPS. The agent loop, tool catalog, Worker, and most of the data model are unchanged. What changes is the front door and the operating model. **v0.3 supersedes v0.2's commercial and ownership model:** monthly subscription replaces the £997 one-time install, and SendVolley owns/manages the VPS fleet rather than the client owning their box.
 
-Last updated: May 16, 2026.
+Last updated: May 30, 2026.
 
 ---
 
@@ -12,7 +12,7 @@ Last updated: May 16, 2026.
 
 A custom Python agent that runs **one instance per SendVolley client**, on a dedicated Hetzner CX23 VPS provisioned by SendVolley's onboarding flow. The agent:
 
-- Receives the client's messages through a web chat UI hosted on the client's own VPS. The client logs in at `https://<client-id>.sendvolley.com` and chats with the agent in the browser.
+- Receives the client's messages through a web chat UI hosted on a SendVolley-owned VPS dedicated to that client (single-tenant). The client logs in at `https://<client-id>.sendvolley.com` and chats with the agent in the browser.
 - Reasons about what the client is asking using Claude (Anthropic API).
 - Calls a small set of tools to do real work: generate cold-email copy (via the SendVolley MCP Worker), search prospects (Apollo), verify email addresses (Bouncer), schedule sends and pull stats (Instantly), and read/write per-client memory (local SQLite).
 - Streams progress events and the final reply back into the chat UI as the tools execute.
@@ -34,7 +34,7 @@ It is **not** a general-purpose agent, **not** a Hermes-style framework, **not**
                                               HTTPS    │
                                                        ▼
    ┌────────────────────────────────────────────────────────────────┐
-   │  Per-client Hetzner VPS  (sendvolley-client-<client_id>)       │
+   │  SendVolley-owned VPS (single-tenant, sendvolley-client-<id>)  │
    │                                                                 │
    │     ┌───────────────────────────────────────────────────┐       │
    │     │ Caddy (TLS termination, Let's Encrypt auto-cert)  │       │
@@ -69,7 +69,7 @@ It is **not** a general-purpose agent, **not** a Hermes-style framework, **not**
 ```
 
 **Role legend:**
-- On-VPS code = "your code per client" (Caddy, FastAPI, chat UI, agent loop, SQLite, systemd).
+- On-VPS code = "your code per client" (Caddy, FastAPI, chat UI, agent loop, SQLite, systemd). VPS is SendVolley-owned, single-tenant, dedicated to that client.
 - SendVolley MCP Worker = THE MOAT. Lives separately on Cloudflare, hosts the copy-generation prompt. Never deployed per-client.
 - External APIs = Anthropic, Apollo, Bouncer, Instantly. Third-party services we call.
 - Twilio is gone from v1 entirely. WhatsApp/Telegram/SMS are not v1 surfaces.
@@ -115,7 +115,7 @@ These are decided. **Do not relitigate without an explicit ARCHITECTURE.md edit.
 WhatsApp, Telegram, SMS, and email are explicitly not v1 interfaces. The reasons:
 
 - No third-party platform gatekeeper (no Meta verification, no Twilio template approval).
-- Client secrets (API keys) never leave the client's VPS.
+- Client secrets (API keys) never leave the SendVolley-owned VPS dedicated to that client.
 - Variants render as proper cards with copy actions, not plain text within a messaging app's 1600-char limit.
 - Proactive messages cost nothing extra (no per-template fees).
 - Onboarding a new client requires no external account provisioning.
@@ -126,9 +126,15 @@ A native mobile experience is a v2 candidate, most likely as a PWA, deliberately
 
 **Wildcard DNS:** `*.sendvolley.com` resolves to the appropriate per-client VPS IP in v1 (a Hetzner load balancer is a v2 optimisation). Each client gets `<client-id>.sendvolley.com`. **Caddy** runs on each VPS as a reverse proxy in front of FastAPI, handling automatic Let's Encrypt SSL provisioning and renewal. No manual cert management ever.
 
-### 4.3 Anthropic API key strategy
+### 4.3 Anthropic API key strategy  (REVISED v0.3)
 
-**v1: SendVolley uses its own single Anthropic API key** for all clients. Cost is absorbed by SendVolley as part of the £997 install (per §4.7). This reduces onboarding friction (no "get an Anthropic API key" step for new clients). **v2: client-supplied keys** become a configurable option for larger clients who want billing isolation.
+**v1: SendVolley uses its own single Anthropic API key** for all clients. Cost absorbed into the monthly subscription (per §4.7).
+
+**Hardening (mandatory before any non-dogfood client onboards):**
+- A hard monthly spend cap is set on the shared key at the Anthropic console, sized to expected fleet generation volume plus headroom. A leaked or abused key cannot run up an unbounded bill.
+- The client has no root on the box (SendVolley owns the VPS, §4.7), so the shared key is not client-extractable. This is the primary mitigation; the spend cap is defence in depth.
+
+**v2: client-supplied keys** (`ANTHROPIC_KEY_MODE="client"`) become available for larger clients wanting billing isolation, per the existing `config.py` / `clients.anthropic_api_key` mechanism. Migration cost unchanged (~20 lines).
 
 The code must support this future migration cheaply. Specifically:
 - `config.py` has `ANTHROPIC_KEY_MODE` env var, values: `"ours"` (v1) or `"client"` (v2).
@@ -148,9 +154,9 @@ The previous v1 design used Twilio HMAC webhook signature verification. That mec
 
 Two clear categories:
 
-**Client secrets.** Anything that could be used to act on behalf of the client: Apollo API key, Instantly API key, Bouncer API key, the client's login password (bcrypt'd), the session cookie secret, any future OAuth tokens, the agent's own Anthropic key when we move to client-supplied (v2). These live **exclusively on the client's VPS in `.env`** (or in SQLite for the password hash and session data). They never leave the VPS, never appear in centralised infrastructure, never sit in a SendVolley-controlled database.
+**Client secrets.** Anything that could be used to act on behalf of the client: Apollo API key, Instantly API key, Bouncer API key, the client's login password (bcrypt'd), the session cookie secret, any future OAuth tokens, the agent's own Anthropic key when we move to client-supplied (v2). These live **exclusively on the SendVolley-owned VPS dedicated to that client in `.env`** (or in SQLite for the password hash and session data). They never leave the VPS, never appear in centralised infrastructure, never sit in a SendVolley-controlled database. Note: although these secrets live on the box, the client has no root access (§4.7), so 'on the box' does not mean 'client-accessible'; it means contained to that single tenant's isolated instance and out of central infrastructure.
 
-**Client metadata.** Non-secret operational facts about the client: `client_id`, display name, the VPS IP they live on, the subdomain they own, the date they onboarded, account status (active / paused / churned), last contact date, notes for support. These live in a **central registry** managed by SendVolley.
+**Client metadata.** Non-secret operational facts about the client: `client_id`, display name, the VPS IP they live on, the subdomain assigned to them, the date they onboarded, account status (active / paused / churned), last contact date, notes for support. These live in a **central registry** managed by SendVolley.
 
 For v1, the central registry is a Google Sheet or Notion page maintained by the operator (you). Cheap, fast, sufficient up to ~5 clients.
 
@@ -172,24 +178,30 @@ Implementation:
 - Login form at `/login`. On success, set a signed session cookie (HttpOnly, Secure, SameSite=Lax). On failure, log to `auth_failures` and return a generic error message.
 - Session cookies signed with `WEB_SESSION_SECRET` (a long random string set at install time). Sessions have a 30-day idle timeout and a 90-day absolute timeout.
 - Logout clears the cookie and invalidates the server-side session row.
-- Password reset in v1 is via CLI on the VPS: `sudo -u sendvolley sendvolley-agent reset-password <new-password>`. This is acceptable because (a) the client can SSH if they need to, or (b) they email SendVolley support and the operator resets it. No email infrastructure required for v1.
+- Password reset in v1 is operator-only, via CLI on the VPS: `sudo -u sendvolley sendvolley-agent reset-password <new-password>`. The client does NOT have SSH/root access (SendVolley owns the box, per §4.7), so reset is not self-service: the client emails SendVolley support and the operator runs the reset. No email infrastructure required for v1.
 - `INITIAL_ADMIN_PASSWORD` is set at install time and used for the first login. The user is forced to change it on first login (`must_change_password=1` until they do).
 
 **Threat model bounds.** v1 assumes the client's VPS is not actively targeted. The `/login` endpoint has basic rate limiting (5 attempts per 15 minutes per IP, then exponential backoff). Brute-force resistance comes from bcrypt cost factor (12). Sophisticated targeted attacks against a specific client's VPS are out of scope for v1; if the threat model shifts, v1.x adds 2FA via TOTP.
 
-### 4.7 Pricing model
+### 4.7 Commercial model  (REVISED v0.3 — supersedes "£997 one-time install")
 
-**£997 one-time install.** Client pays once. SendVolley provisions a VPS, installs the agent, configures the subdomain, sets up the initial login. Client owns the VPS thereafter.
+The £997 one-time install is withdrawn. SendVolley is a monthly subscription.
 
-**Worker generation costs absorbed by SendVolley.** Every `generate_copy` call costs Anthropic spend (currently ~$0.01 per call at observed token shapes). SendVolley covers this. At 50 clients × 100 generations/month, total cost is ~$50/month. Sustainable indefinitely at the v1 price point. The cost is purely usage-driven; churned clients drop to zero immediately.
+**Recurring fee.** The client pays monthly (working price £79/mo, annual prepay £790/yr pushed as the default; see pricing notes in BACKLOG). Optional one-time done-for-you setup fee (£297) covers domain/DNS/warmup configuration.
 
-**Fair-use clause in T&C.** Typical use is described as "ordinary cold outreach campaign volume" (a working number: up to 500 generations per month per client). Sustained use beyond this triggers a conversation with the client about a service upgrade. The clause exists to handle the edge case where someone wires the agent into a script and generates 50,000 variants in a week; it should never affect a normal operator.
+**Enforcement = the Worker token, not box access.** The recurring product is access to the SendVolley MCP Worker (`generate_copy`). Each client VPS holds a **per-client Worker token** (`sv_live_<client_id>_...`), NOT a global token. On non-payment, SendVolley revokes that client's token server-side. `generate_copy` then returns auth errors, the agent is useless for its core job, and no action on the client's box is required. This is the kill switch. (Implementation note: see §8 — `SENDVOLLEY_WORKER_TOKEN` is provisioned per client and recorded in the central registry; revocation is a registry + Worker operation.)
 
-**Bespoke development at £200/hr.** New tools, custom integrations, prompt iteration beyond standard monthly cadence, anything outside the box of "what's installed today." Likely packaged as fixed-price bundles in practice ("Custom integration: £950 for up to 5 hours") because hourly quotes are uncomfortable for buyers; the £200/hr is the underlying rate.
+**VPS ownership and cost.** SendVolley owns the Hetzner account and every box. Single-tenant: one client per VPS, no shared compute, no shared data. The client has no root by default. Infra cost (~€5/mo per box) is absorbed into the subscription. Positioning: "your own private, isolated, exportable instance."
 
-**Ongoing costs the client bears directly:** Hetzner VPS (~€4.79/month), Apollo subscription, Instantly subscription, Bouncer credits, any Google Workspace they want for email. The client pays these vendors directly. SendVolley does not act as a reseller.
+**Data protection.** The isolation is real (one tenant per box) but the client does **not** own the server. The customer-facing commitments that make this credible, and that must be honoured in the T&C / DPA:
+- Per-tenant isolation: a client's data is never co-mingled with another's.
+- No-data-use: SendVolley never uses client prospect data to train anything or for any purpose beyond running that client's service.
+- Data export / takeout: the client can request a full export of their data (SQLite contents: conversations, memory_facts, campaign records) at any time, and on cancellation. Export format and SLA defined in T&C.
+- SendVolley is a data processor; a DPA is in place before any paying client is onboarded. (Legal review required — see note below.)
 
-**When a client churns:** the VPS continues to run until they cancel Hetzner. SendVolley's Worker costs drop to zero (no calls). SendVolley does not "deactivate" the VPS remotely; the client owns it.
+Worker generation cost is usage-driven and trivial at fleet scale (~$0.01/call). Churned clients drop to zero on token revocation. Fair-use clause (working number 500 generations/month/client) unchanged.
+
+**Bespoke development at £200/hr** unchanged, but **FENCED: not offered at launch.** Reason: selling bespoke hours sells the operator's own time, which is the scarce resource the subscription model exists to protect. Revisit post-revenue.
 
 ---
 
@@ -330,7 +342,7 @@ ANTHROPIC_API_KEY             # SendVolley's key in v1
 ANTHROPIC_KEY_MODE=ours       # "ours" or "client" (v2)
 
 SENDVOLLEY_WORKER_URL         # https://sendvolley-mcp.gian-31d.workers.dev
-SENDVOLLEY_WORKER_TOKEN       # sv_live_... bearer token
+SENDVOLLEY_WORKER_TOKEN       # sv_live_<client_id>_... per-client bearer token; provisioned at install, recorded in the central registry, revocable centrally (kill switch, see §4.7)
 
 WEB_BASE_URL                  # https://<client-id>.sendvolley.com
 WEB_SESSION_SECRET            # 64+ char random string, set at install
@@ -353,6 +365,8 @@ SESSION_ABSOLUTE_TIMEOUT_DAYS=90
 LOGIN_RATE_LIMIT_ATTEMPTS=5
 LOGIN_RATE_LIMIT_WINDOW_MINUTES=15
 ```
+
+The Worker token is unique per client. Revoking it centrally disables `generate_copy` for that client only, which is the non-payment kill switch defined in §4.7.
 
 Twilio environment variables (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_NUMBER`, `TWILIO_WEBHOOK_URL`) are removed from v0.2 entirely. The migration step on existing VPSes deletes these lines from `.env` and the related code paths.
 
@@ -474,6 +488,8 @@ Facts are never hard-deleted. Replacement uses `superseded_by` to link the old f
 
 `recall_facts` returns only active (non-superseded) facts for the client.
 
+Data export note: §4.7 commits to client data takeout. The client-facing export MUST return only active (non-superseded) facts, i.e. the same set `recall_facts` returns (superseded_by IS NULL). Do NOT include the full supersession history in a client export; exposing the supersededBy chain leaks the edit history of what the agent learned and corrected about the client. Internal/operator exports may include the full history; client takeout must not.
+
 ### 11.7 Iteration-limit handling
 
 When `AgentIterationLimitExceeded` is raised in the agent loop:
@@ -514,7 +530,7 @@ Validators baked in for every field that has a structural constraint:
 - `CLIENT_ID` matches `^[a-z0-9-]+$` (lowercase, digits, hyphens only).
 - `SENDVOLLEY_WORKER_URL` and `WEB_BASE_URL`: parsed via `urllib.parse.urlparse`. Scheme must be `https`, netloc must be present, any trailing `/` is stripped at validation time for predictable string concatenation downstream.
 - `ANTHROPIC_API_KEY` starts with `sk-ant-` (catches paste-the-wrong-thing mistakes).
-- `SENDVOLLEY_WORKER_TOKEN` starts with `sv_live_`.
+- `SENDVOLLEY_WORKER_TOKEN` starts with `sv_live_` and is unique per client (not a fleet-wide shared token).
 - `WEB_SESSION_SECRET` is at least 64 characters.
 - `INITIAL_ADMIN_PASSWORD` is at least 12 characters.
 - `INITIAL_ADMIN_USERNAME` is a non-empty string containing an `@` (we use email-as-username convention).
@@ -574,6 +590,29 @@ The current deployed v0.1 instance (Hetzner CX23 at `sendvolley.sendvolley.com`)
 6. Delete `webhook.py` and the WhatsApp-specific code in `twilio_client.py` once auth and chat replace it.
 
 The v0.1 WhatsApp pipeline remains operational during the migration until the web chat is verified working end-to-end. Then Twilio is unwired in a single cleanup commit.
+
+---
+
+### 13. Fleet observability  (NEW v0.3 — normative)
+
+Pattern: push, not pull. Central never reaches into a box. Each box pushes a heartbeat to the central receiver (Cloudflare Worker + KV/D1, the existing stack) every 60–120s. Each box authenticates with its own per-box token. Heartbeat carries metadata only, never secrets.
+
+Heartbeat payload (minimum):
+- last_agent_loop_at, last_cron_run_at
+- integration status booleans: apollo / instantly / bouncer connected
+- resource pressure: mem %, disk %, swap %
+- campaign signal: sends_today, bounce_rate, reply_rate, any_campaign_paused
+- error_count since last beat
+- agent git commit (so stale-code boxes are visible immediately)
+
+Alerting is the load-bearing part, not the dashboard. Central pushes an alert to the operator (reuse the Telegram/WhatsApp gateway, pointed at the operator) when: a box goes silent, bounce rate spikes, disk > 85%, or an integration drops. Dashboard is a glance-only nicety: one row per client, R/A/G, last seen, today's numbers.
+
+Guardrails:
+- Full logs stay local on each box (rolling, capped). Only error counts and summaries ship to central. Never ship raw logs.
+- No Prometheus / Grafana / ELK at v1. Heartbeat → Worker → KV → thin dashboard → push alerts is the correct weight for tens-to-low-hundreds of single-tenant, I/O-bound boxes.
+- Operational consequence of SendVolley owning the fleet: box uptime is now SendVolley's responsibility, not the client's. Build the heartbeat emitter and push alerting BEFORE onboarding client #2. This is the line between "owns the fleet" and "babysits the fleet."
+
+Build order: heartbeat emitter in the agent, then receiver + roster + alert rules on the Worker. Alerting before dashboard.
 
 ---
 
