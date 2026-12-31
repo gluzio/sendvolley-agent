@@ -1,0 +1,42 @@
+name: Gitleaks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 4 * * 2'
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check history without publishing matches
+        shell: bash
+        run: |
+          set -eu
+          image=ghcr.io/gitleaks/gitleaks@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
+          docker pull "$image"
+          mkdir "$RUNNER_TEMP/audit"
+          cd "$RUNNER_TEMP/audit"
+          touch .gitleaksignore
+          git -C "$GITHUB_WORKSPACE" log --all HEAD --format= --name-only -z > paths
+          status=0
+          if grep -zEq '(^|/)([.]env([.][^/]*)?|[.]dev[.]vars([.][^/]*)?)$' paths; then
+            echo "::warning::Environment filename in history. May include safe example files."
+          fi
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$PWD/.gitleaksignore:/empty:ro" \
+            "$image" git --redact=100 --ignore-gitleaks-allow --gitleaks-ignore-path=/empty \
+            --log-opts="--all HEAD" --exit-code=42 /repo >/dev/null 2>&1 || status=$?
+          case "$status" in
+            0) echo "No Gitleaks matches detected" ;;
+            42) echo "::error::Possible secret in history. Review privately." ; exit 1 ;;
+            *) echo "::error::Scan incomplete (exit $status)" ; exit 2 ;;
+          esac
